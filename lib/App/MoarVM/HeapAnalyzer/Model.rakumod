@@ -476,40 +476,65 @@ submethod BUILD(IO::Path :$file = die "Must construct model with a file") {
         @!unparsed-snapshots = @snapshots;
     }
     elsif $!version == 2 {
-        my $fh = MyLittleBuffer.new(fh => $file.open(:r, :bin));
-        constant index-entries = 4;
-        constant per-snapshot-entries = 4;
-        $fh.seek(-8 * index-entries, SeekFromEnd);
-        my @sizes = readSizedInt64($fh.gimme(8)) xx index-entries;
-        my ($stringheap_size, $types_size, $staticframe_size, $snapshot_entry_count) = @sizes;
-        @sizes.pop; # remove the number of snapshot entries
-
-        sub fh-at($pos) {
-            my $fh = MyLittleBuffer.new(fh => $file.open(:r, :bin, :buffer(4096)));
-            $fh.seek($pos, SeekFromBeginning);
-            $fh
+        # The writer emits an incremental strings/types/frames section group
+        # after every snapshot (holding whatever is new since the last group),
+        # plus a final empty group before the index. The index only records
+        # the size of the last group written, so the sections must be located
+        # by walking the file. Types and frames sections carry their entry
+        # count; the strings section does not (its count field is the number
+        # of strings written before it), so it is scanned entry by entry
+        # until the types header shows up at a string boundary.
+        my $raw = $file.open(:r, :bin);
+        my $fsize = $file.s;
+        sub u64-at($pos) {
+            $raw.seek($pos, SeekFromBeginning);
+            my $buf = $raw.read(8);
+            die "unexpected end of file at $pos" unless $buf.elems == 8;
+            readSizedInt64($buf)
+        }
+        sub tag-at($pos) {
+            $raw.seek($pos, SeekFromBeginning);
+            $raw.read(4).decode("latin1")
         }
 
-        $fh.seek(-8 * index-entries - (8 * per-snapshot-entries) * $snapshot_entry_count, SeekFromEnd);
+        my $snapshot_entry_count = u64-at($fsize - 8);
+        my $toc-pos = $fsize - 8 * 4 - 8 * 4 * $snapshot_entry_count;
+
+        my (@str-spans, @type-spans, @frame-spans);
+        sub walk-section-group($start) {
+            my $pos = $start;
+            die "expected a strings header at $pos" unless tag-at($pos) eq 'strs';
+            my $str-start = $pos + 4 + 8;
+            $pos = $str-start;
+            until tag-at($pos) eq 'type' && u64-at($pos + 12) == 16 {
+                $pos += 8 + u64-at($pos);
+            }
+            @str-spans.push($(+$str-start, +$pos));
+            my $type-count = u64-at($pos + 4);
+            @type-spans.push($($pos + 20, $type-count));
+            $pos += 20 + 16 * $type-count;
+            die "expected a frames header at $pos" unless tag-at($pos) eq 'fram';
+            my $frame-count = u64-at($pos + 4);
+            @frame-spans.push($($pos + 20, $frame-count));
+            $pos + 20 + 32 * $frame-count
+        }
+
         my $snapshot-position = 16;
-        @!unparsed-snapshots = do for ^$snapshot_entry_count {
-            my @buf := $fh.gimme(per-snapshot-entries * 8);
-            my @sizes = readSizedInt64(@buf), readSizedInt64(@buf), readSizedInt64(@buf), readSizedInt64(@buf);
+        @!unparsed-snapshots = do for ^$snapshot_entry_count -> $i {
+            my $entry = $toc-pos + 8 * 4 * $i;
+            my ($coll-size, $refs-size, $refs-mid) = u64-at($entry), u64-at($entry + 8), u64-at($entry + 16);
             my $collpos = $snapshot-position;
-            my $refspos = $collpos + @sizes[0];
-            my $halfrefpos = $refspos + @sizes[2];
-            my $incrementalpos = $refspos + @sizes[1];
-            $snapshot-position += @sizes[0] + @sizes[1] + @sizes[3];
+            my $refspos = $collpos + $coll-size;
+            my $halfrefpos = $refspos + $refs-mid;
+            my $incrementalpos = $refspos + $refs-size;
+            $snapshot-position = walk-section-group($incrementalpos);
             [$collpos, $halfrefpos, $refspos, $incrementalpos, $file];
         }
+        $raw.close;
 
-        my @positions = [\+] $snapshot-position, $stringheap_size, $types_size, $staticframe_size;
-        my @fds = @positions.map(&fh-at);
-        my ($stringheap_fd, $types_fd, $staticframe_fd, $snapshots_fd) = @fds;
-
-        $!strings-promise       = start self!parse-strings-ver2($stringheap_fd);
-        $!types-promise         = start self!parse-types-ver2($types_fd);
-        $!static-frames-promise = start self!parse-static-frames-ver2($staticframe_fd);
+        $!strings-promise       = start self!parse-strings-ver2($file, @str-spans);
+        $!types-promise         = start self!parse-types-ver2($file, @type-spans);
+        $!static-frames-promise = start self!parse-static-frames-ver2($file, @frame-spans);
     }
 }
 
@@ -518,41 +543,78 @@ sub expect-header($fh, $name, $text = $name.substr(0, 4)) {
     die "expected the $name header at 0x{ ($fh.tell - $text.chars).base(16) }, but got $result.raku() instead." unless $result eq $text;
 }
 
-method !parse-strings-ver2($fh) {
-    expect-header($fh, "strings", "strs");
-    my $stringcount = readSizedInt64($fh.gimme(8));
-    do for ^$stringcount {
-        my $length = readSizedInt64($fh.gimme(8));
-        $length ?? $fh.exactly($length).decode("utf8")
-                !! ""
+method !parse-strings-ver2($file, @spans) {
+    my $fh = $file.open(:r, :bin);
+    my @strings;
+    for @spans -> ($start, $end) {
+        $fh.seek($start, SeekFromBeginning);
+        my $pos = $start;
+        while $pos < $end {
+            my $length = readSizedInt64($fh.read(8));
+            @strings.push: $length ?? $fh.read($length).decode("utf8") !! "";
+            $pos += 8 + $length;
+        }
     }
+    $fh.close;
+    @strings
 }
-method !parse-types-ver2($fh) {
-    expect-header($fh, "types");
-    my ($typecount, $size-per-type) = readSizedInt64($fh.gimme(8)) xx 2;
+
+# The ver2 writer copies eight bytes from each four byte struct field, so
+# files written since the fields shrank hold each record as interleaved
+# 32 bit values with the second field doubled. Files from before that hold
+# true 64 bit fields. Told apart by the doubled field.
+method !parse-types-ver2($file, @spans) {
+    my $fh = $file.open(:r, :bin);
     my int @repr-name-indexes;
     my int @type-name-indexes;
-    for ^$typecount {
-        my @buf := $fh.gimme(16);
-        @repr-name-indexes.push(readSizedInt64(@buf));
-        @type-name-indexes.push(readSizedInt64(@buf));
+    for @spans -> ($start, $count) {
+        next unless $count;
+        $fh.seek($start, SeekFromBeginning);
+        my $buf = $fh.read(16 * $count);
+        my $interleaved = $buf.read-uint32(4, LittleEndian) == $buf.read-uint32(8, LittleEndian);
+        for ^$count -> $i {
+            my $off = 16 * $i;
+            if $interleaved {
+                @repr-name-indexes.push($buf.read-uint32($off,     LittleEndian));
+                @type-name-indexes.push($buf.read-uint32($off + 4, LittleEndian));
+            }
+            else {
+                @repr-name-indexes.push($buf.read-uint64($off,     LittleEndian));
+                @type-name-indexes.push($buf.read-uint64($off + 8, LittleEndian));
+            }
+        }
     }
+    $fh.close;
     Types.new(:@repr-name-indexes, :@type-name-indexes, strings => await $!strings-promise);
 }
-method !parse-static-frames-ver2($fh) {
-    expect-header($fh, "frames");
-    my ($staticframecount, $size-per-frame) = readSizedInt64($fh.gimme(4)) xx 2;
+method !parse-static-frames-ver2($file, @spans) {
+    my $fh = $file.open(:r, :bin);
     my int @name-indexes;
     my int @cuid-indexes;
     my int32 @lines;
     my int @file-indexes;
-    for ^$staticframecount {
-        my @buf := $fh.gimme(24);
-        @name-indexes.push(readSizedInt64(@buf));
-        @cuid-indexes.push(readSizedInt64(@buf));
-        @lines       .push(readSizedInt64(@buf));
-        @file-indexes.push(readSizedInt64(@buf));
+    for @spans -> ($start, $count) {
+        next unless $count;
+        $fh.seek($start, SeekFromBeginning);
+        my $buf = $fh.read(32 * $count);
+        my $interleaved = $buf.read-uint32(4, LittleEndian) == $buf.read-uint32(8, LittleEndian);
+        for ^$count -> $i {
+            my $off = 32 * $i;
+            if $interleaved {
+                @name-indexes.push($buf.read-uint32($off,      LittleEndian));
+                @cuid-indexes.push($buf.read-uint32($off +  4, LittleEndian));
+                @lines       .push($buf.read-uint32($off + 12, LittleEndian));
+                @file-indexes.push($buf.read-uint32($off + 20, LittleEndian));
+            }
+            else {
+                @name-indexes.push($buf.read-uint64($off,      LittleEndian));
+                @cuid-indexes.push($buf.read-uint64($off +  8, LittleEndian));
+                @lines       .push($buf.read-uint64($off + 16, LittleEndian));
+                @file-indexes.push($buf.read-uint64($off + 24, LittleEndian));
+            }
+        }
     }
+    $fh.close;
     StaticFrames.new(
         :@name-indexes, :@cuid-indexes, :@lines, :@file-indexes,
         strings => await $!strings-promise
@@ -732,7 +794,9 @@ method !parse-snapshot($snapshot-task) {
                 my $fh := MyLittleBuffer.new(fh => $snapshot-task.tail.open(:r, :bin, :buffer(4096)));
                 $fh.seek($pos, SeekFromBeginning);
 
-                my int $size = $fh.exactly(1)[0];
+                # The .Int works around indexing a writable Buf handing back
+                # a uint reference that a native int assignment rejects.
+                my int $size = $fh.exactly(1)[0].Int;
 
                 for ^$n {
                     my @buf;
